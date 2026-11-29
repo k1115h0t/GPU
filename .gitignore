@@ -2,3 +2,7 @@ kk_compile.log
 gpu.log
 kk_run.log
 kk
+monitor_stdout.log
+.kk_running.lock
+.kk_running.pid
+.gpu_experiment_running

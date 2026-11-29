@@ -25,6 +25,10 @@ MONITOR_LOG="gpu.log"
 COMPILE_LOG="kk_compile.log"
 RUN_LOG="kk_run.log"
 LOCK_FILE=".kk_running.lock"
+KK_PID_FILE=".kk_running.pid"
+# run-with-gpu.sh creates this file while an experiment is active.  A file is
+# used so it is visible even when this monitor is sleeping or waiting for kk.
+PAUSE_FILE=".gpu_experiment_running"
 
 # ================= 状态变量 =================
 IDLE_TIMER=0
@@ -42,6 +46,7 @@ log_compile() {
 }
 
 cleanup() {
+    stop_kk "守护脚本退出"
     rm -f "$LOCK_FILE"
     log_monitor "收到退出信号，清理锁文件并退出。"
     exit 0
@@ -86,6 +91,48 @@ has_compute_process() {
         -i "$GPU_ID" 2>/dev/null | sed '/^[[:space:]]*$/d')
 
     [ -n "$pids" ]
+}
+
+# An experiment has priority over the keep-alive workload.  If its wrapper
+# crashed, remove the stale marker so keep-alive is not disabled forever.
+experiment_is_running() {
+    if [ ! -f "$PAUSE_FILE" ]; then
+        return 1
+    fi
+
+    local experiment_pid
+    experiment_pid=$(head -n 1 "$PAUSE_FILE" 2>/dev/null)
+    if [[ "$experiment_pid" =~ ^[0-9]+$ ]] && kill -0 "$experiment_pid" 2>/dev/null; then
+        return 0
+    fi
+
+    rm -f "$PAUSE_FILE"
+    log_monitor "发现过期的实验暂停标记，已自动清理。"
+    return 1
+}
+
+stop_kk() {
+    local reason="$1"
+    local kk_pid
+
+    [ -f "$KK_PID_FILE" ] || return 0
+    kk_pid=$(head -n 1 "$KK_PID_FILE" 2>/dev/null)
+    if [[ "$kk_pid" =~ ^[0-9]+$ ]] && kill -0 "$kk_pid" 2>/dev/null; then
+        log_monitor "$reason：停止保活进程 kk (PID=$kk_pid)。"
+        kill -TERM "$kk_pid" 2>/dev/null || true
+
+        local attempt
+        for attempt in {1..25}; do
+            kill -0 "$kk_pid" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "$kk_pid" 2>/dev/null; then
+            log_monitor "kk 未在 5 秒内退出，发送 SIGKILL。"
+            kill -KILL "$kk_pid" 2>/dev/null || true
+        fi
+    fi
+
+    rm -f "$KK_PID_FILE" "$LOCK_FILE"
 }
 
 # ================= 编译 kk =================
@@ -172,6 +219,12 @@ run_kk() {
         return 1
     fi
 
+    # Covers the small race between the pre-run check and this launch.
+    if experiment_is_running; then
+        log_monitor "检测到实验启动标记，取消本轮保活。"
+        return 1
+    fi
+
     # 再次获取一次最新 free memory，保证取的是“当前”值
     if ! get_gpu_status; then
         log_monitor "执行前获取 GPU 状态失败。"
@@ -187,17 +240,23 @@ run_kk() {
     local kk_args
 
     kk_mem_gb=$(calc_kk_mem_gb "$FREE_MEM")
-    kk_args="${kk_mem_gb} ${KK_UTILIZATION} ${KK_GPU_ID} ${KK_OCCUPY_HOURS}"
+    # kk: memory(GB), occupied time(hours), GPU id, utilization.
+    kk_args="${kk_mem_gb} ${KK_OCCUPY_HOURS} ${KK_GPU_ID} ${KK_UTILIZATION}"
 
     touch "$LOCK_FILE"
 
     log_monitor "当前可用显存: ${FREE_MEM}MB，取 ${MEM_PERCENT}% => ${kk_mem_gb} GB"
     log_monitor "开始执行 ./$KK_BINARY $kk_args"
 
-    ./"$KK_BINARY" $kk_args >> "$RUN_LOG" 2>&1
+    # Keep its PID so the wrapper can terminate only this disposable workload
+    # before it launches an experiment.
+    ./"$KK_BINARY" $kk_args >> "$RUN_LOG" 2>&1 &
+    local kk_pid=$!
+    echo "$kk_pid" > "$KK_PID_FILE"
+    wait "$kk_pid"
     local kk_exit_code=$?
 
-    rm -f "$LOCK_FILE"
+    rm -f "$KK_PID_FILE" "$LOCK_FILE"
 
     if [ "$kk_exit_code" -eq 0 ]; then
         log_monitor "./$KK_BINARY 正常执行结束。"
@@ -210,6 +269,15 @@ run_kk() {
 
 # ================= 主循环 =================
 while true; do
+    if experiment_is_running; then
+        if [ "$IDLE_TIMER" -gt 0 ]; then
+            log_monitor "实验正在运行，暂停保活并将空闲计时器归零。"
+        fi
+        IDLE_TIMER=0
+        sleep "$CHECK_INTERVAL"
+        continue
+    fi
+
     if ! get_gpu_status; then
         log_monitor "获取 GPU-$GPU_ID 状态失败。"
         sleep "$CHECK_INTERVAL"
